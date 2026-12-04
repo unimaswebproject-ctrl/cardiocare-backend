@@ -1,21 +1,33 @@
 
 import os
+import time
+import logging
+from io import BytesIO
+
 import numpy as np
 import tensorflow as tf
 
+from PIL import Image, UnidentifiedImageError
 from flask import Flask, request, jsonify
 from flask_cors import CORS
-from PIL import Image
-from io import BytesIO
+
 
 # ==========================================
-# CARDIOCARE CONFIGURATION
+# 1. APPLICATION CONFIGURATION
 # ==========================================
 
 app = Flask(__name__)
+
 CORS(app)
 
 app.config["MAX_CONTENT_LENGTH"] = 10 * 1024 * 1024
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(message)s"
+)
+
+logger = logging.getLogger("CardioCare")
 
 IMAGE_SIZE = (224, 224)
 
@@ -26,114 +38,158 @@ CLASS_NAMES = [
     "Ventricular Hypertrophy"
 ]
 
+
+# ==========================================
+# 2. MODEL CONFIGURATION
+# ==========================================
+
 MODEL_PATHS = {
     "best_model": "best_heart_model.keras",
     "final_model": "final_heart_model.keras"
 }
 
-# ==========================================
-# LOAD BOTH TENSORFLOW MODELS
-# ==========================================
-
 models = {}
+
+
+# ==========================================
+# 3. LOAD AI MODELS
+# ==========================================
 
 def load_models():
 
+    logger.info("======================================")
+    logger.info("Loading CardioCare AI models...")
+    logger.info("======================================")
+
     for model_name, model_path in MODEL_PATHS.items():
 
-        if not os.path.exists(model_path):
-            print(f"WARNING: {model_path} not found.")
-            continue
+        start_time = time.perf_counter()
 
         try:
-            print(f"Loading {model_name}...")
 
-            models[model_name] = tf.keras.models.load_model(
+            logger.info("Loading model: %s", model_name)
+
+            model = tf.keras.models.load_model(
                 model_path,
                 compile=False
             )
 
-            print(f"{model_name} loaded successfully.")
+            models[model_name] = model
 
-        except Exception as error:
-            print(f"Error loading {model_name}: {error}")
+            elapsed = time.perf_counter() - start_time
+
+            logger.info(
+                "%s loaded successfully in %.2f seconds",
+                model_name,
+                elapsed
+            )
+
+        except Exception:
+
+            logger.exception(
+                "Failed to load model: %s",
+                model_name
+            )
+
+    logger.info("Models loaded: %s", list(models.keys()))
+    logger.info("======================================")
 
 
 load_models()
 
+
 # ==========================================
-# IMAGE PREPROCESSING
+# 4. IMAGE PREPROCESSING
 # ==========================================
 
-def preprocess_image(image):
+def preprocess_image(image_file):
 
-    image = image.convert("RGB")
+    start_time = time.perf_counter()
+
+    image = Image.open(BytesIO(image_file)).convert("RGB")
+
     image = image.resize(IMAGE_SIZE)
 
-    image_array = np.array(
-        image,
-        dtype=np.float32
-    )
+    image_array = np.array(image, dtype=np.float32)
 
-    # Assumption: training used normalization /255
     image_array = image_array / 255.0
 
-    image_array = np.expand_dims(
-        image_array,
-        axis=0
+    image_array = np.expand_dims(image_array, axis=0)
+
+    elapsed = time.perf_counter() - start_time
+
+    logger.info(
+        "[CardioCare] Image preprocessing: %.3f seconds",
+        elapsed
     )
 
-    return image_array
+    return image_array, elapsed
+
 
 # ==========================================
-# PREDICTION FUNCTION
+# 5. MODEL PREDICTION
 # ==========================================
 
-def predict(model, image_array):
+def predict_with_model(model, image_array):
 
-    output = model.predict(
+    start_time = time.perf_counter()
+
+    predictions = model.predict(
         image_array,
         verbose=0
     )
 
-    scores = np.asarray(output).reshape(-1)
+    elapsed = time.perf_counter() - start_time
 
-    if len(scores) != len(CLASS_NAMES):
+    predictions = np.asarray(predictions)
+
+    predictions = predictions.reshape(-1)
+
+    if len(predictions) != len(CLASS_NAMES):
         raise ValueError(
-            "Model must output exactly four class scores."
+            f"Expected {len(CLASS_NAMES)} outputs, "
+            f"but received {len(predictions)}."
         )
 
-    # Detect probabilities or convert logits to softmax
-    if (
-        np.all(scores >= 0)
-        and np.all(scores <= 1)
-        and np.isclose(np.sum(scores), 1.0, atol=0.02)
+    # Convert logits to probabilities when necessary.
+    if not (
+        np.all(predictions >= 0)
+        and np.all(predictions <= 1)
+        and np.isclose(np.sum(predictions), 1.0, atol=0.01)
     ):
-        probabilities = scores
-    else:
-        shifted = scores - np.max(scores)
-        exp_scores = np.exp(shifted)
-        probabilities = exp_scores / np.sum(exp_scores)
 
-    predicted_index = int(np.argmax(probabilities))
+        exp_values = np.exp(
+            predictions - np.max(predictions)
+        )
 
-    return {
-        "predicted_class": CLASS_NAMES[predicted_index],
-        "confidence": round(
-            float(probabilities[predicted_index]) * 100,
-            2
-        ),
-        "class_scores": {
-            name: round(float(score) * 100, 2)
-            for name, score in zip(
-                CLASS_NAMES,
-                probabilities
-            )
-        }
+        predictions = exp_values / np.sum(exp_values)
+
+    predicted_index = int(np.argmax(predictions))
+
+    predicted_class = CLASS_NAMES[predicted_index]
+
+    confidence = float(predictions[predicted_index])
+
+    class_scores = {
+        CLASS_NAMES[i]: round(float(predictions[i]), 4)
+        for i in range(len(CLASS_NAMES))
     }
 
+    logger.info(
+        "[CardioCare] Model inference: %.3f seconds",
+        elapsed
+    )
+
+    return {
+        "predicted_class": predicted_class,
+        "confidence": round(confidence, 4),
+        "class_scores": class_scores,
+        "prediction_time_seconds": round(elapsed, 3)
+    }
+
+
 # ==========================================
-# HOME ROUTE
+# 6. HOME ENDPOINT
 # ==========================================
 
 @app.route("/", methods=["GET"])
@@ -145,99 +201,258 @@ def home():
         "models_loaded": list(models.keys())
     })
 
+
 # ==========================================
-# HEALTH CHECK
+# 7. HEALTH CHECK ENDPOINT
 # ==========================================
 
 @app.route("/health", methods=["GET"])
 def health():
 
     return jsonify({
-        "status": "healthy",
+        "status": "healthy" if models else "unhealthy",
         "loaded_models": list(models.keys())
     })
 
+
 # ==========================================
-# X-RAY PREDICTION API
+# 8. X-RAY PREDICTION ENDPOINT
 # ==========================================
 
 @app.route("/predict", methods=["POST"])
-def predict_xray():
+def predict():
 
-    if "image" not in request.files:
+    request_start = time.perf_counter()
+
+    logger.info("[CardioCare] Prediction request received")
+
+    # Check whether models are available.
+    if not models:
+
+        logger.error("[CardioCare] No AI models are loaded")
+
         return jsonify({
-            "error": "No X-ray image uploaded."
+            "success": False,
+            "error": "AI models are not available."
+        }), 503
+
+    # Check uploaded image.
+    if "image" not in request.files:
+
+        logger.warning("[CardioCare] No image uploaded")
+
+        return jsonify({
+            "success": False,
+            "error": "Please upload an image using the 'image' field."
         }), 400
 
     uploaded_file = request.files["image"]
 
     if uploaded_file.filename == "":
+
+        logger.warning("[CardioCare] Empty filename")
+
         return jsonify({
+            "success": False,
             "error": "No image selected."
         }), 400
 
     try:
 
-        image = Image.open(
-            BytesIO(uploaded_file.read())
+        # ----------------------------------
+        # Read uploaded image
+        # ----------------------------------
+
+        upload_start = time.perf_counter()
+
+        image_bytes = uploaded_file.read()
+
+        upload_elapsed = time.perf_counter() - upload_start
+
+        logger.info("[CardioCare] Image received after upload")
+        logger.info(
+            "[CardioCare] Image size: %.2f KB",
+            len(image_bytes) / 1024
+        )
+        logger.info(
+            "[CardioCare] Upload reading time: %.3f seconds",
+            upload_elapsed
         )
 
-        image_array = preprocess_image(image)
+        if not image_bytes:
+
+            return jsonify({
+                "success": False,
+                "error": "Uploaded image is empty."
+            }), 400
+
+        # ----------------------------------
+        # Preprocess image
+        # ----------------------------------
+
+        image_array, preprocessing_time = preprocess_image(
+            image_bytes
+        )
+
+        # ----------------------------------
+        # Run both AI models
+        # ----------------------------------
 
         results = {}
         errors = {}
 
         for model_name, model in models.items():
 
+            logger.info(
+                "[CardioCare] Starting prediction: %s",
+                model_name
+            )
+
+            model_start = time.perf_counter()
+
             try:
-                results[model_name] = predict(
+
+                model_result = predict_with_model(
                     model,
                     image_array
                 )
 
+                total_model_time = (
+                    time.perf_counter() - model_start
+                )
+
+                model_result["total_execution_time_seconds"] = round(
+                    total_model_time, 3
+                )
+
+                results[model_name] = model_result
+
+                logger.info(
+                    "[CardioCare] %s completed in %.3f seconds",
+                    model_name,
+                    total_model_time
+                )
+
             except Exception as error:
+
+                logger.exception(
+                    "[CardioCare] Prediction failed for %s",
+                    model_name
+                )
+
                 errors[model_name] = str(error)
 
-        if not results:
-            return jsonify({
-                "error": "No models available for prediction.",
-                "details": errors
-            }), 503
+        # ----------------------------------
+        # Compare model predictions
+        # ----------------------------------
 
-        agreement = None
+        models_agree = None
 
         if len(results) == 2:
-            agreement = (
-                results["best_model"]["predicted_class"]
-                ==
-                results["final_model"]["predicted_class"]
+
+            predictions_list = [
+                result["predicted_class"]
+                for result in results.values()
+            ]
+
+            models_agree = (
+                predictions_list[0] == predictions_list[1]
             )
 
+        # ----------------------------------
+        # Total execution time
+        # ----------------------------------
+
+        total_time = time.perf_counter() - request_start
+
+        logger.info("======================================")
+        logger.info("[CardioCare] PREDICTION SUMMARY")
+        logger.info(
+            "[CardioCare] Preprocessing: %.3f seconds",
+            preprocessing_time
+        )
+        logger.info(
+            "[CardioCare] Total request time: %.3f seconds",
+            total_time
+        )
+        logger.info("[CardioCare] Models completed: %s", list(results.keys()))
+        logger.info("======================================")
+
+        if not results:
+
+            return jsonify({
+                "success": False,
+                "errors": errors,
+                "message": "All model predictions failed."
+            }), 500
+
         return jsonify({
+
             "success": True,
+
             "results": results,
-            "models_agree": agreement,
+
+            "models_agree": models_agree,
+
             "errors": errors,
+
+            "timing": {
+                "upload_reading_seconds": round(upload_elapsed, 3),
+                "preprocessing_seconds": round(preprocessing_time, 3),
+                "total_request_seconds": round(total_time, 3)
+            },
+
             "disclaimer": (
-                "Experimental AI screening only. "
-                "Not a medical diagnosis."
+                "CardioCare is an experimental research tool. "
+                "Its predictions are not a medical diagnosis "
+                "and must not replace professional medical assessment."
             )
+
         })
+
+    except UnidentifiedImageError:
+
+        logger.exception("[CardioCare] Invalid image format")
+
+        return jsonify({
+            "success": False,
+            "error": "Invalid image. Please upload a valid image."
+        }), 400
 
     except Exception as error:
 
+        logger.exception("[CardioCare] Unexpected prediction error")
+
         return jsonify({
+            "success": False,
             "error": str(error)
         }), 500
 
+
 # ==========================================
-# RUN APPLICATION
+# 9. FILE SIZE ERROR HANDLER
+# ==========================================
+
+@app.errorhandler(413)
+def file_too_large(error):
+
+    logger.warning("[CardioCare] Uploaded file exceeds 10 MB")
+
+    return jsonify({
+        "success": False,
+        "error": "Image is too large. Maximum size is 10 MB."
+    }), 413
+
+
+# ==========================================
+# 10. RUN APPLICATION
 # ==========================================
 
 if __name__ == "__main__":
 
+    port = int(os.environ.get("PORT", 5000))
+
     app.run(
         host="0.0.0.0",
-        port=int(os.environ.get("PORT", 5000)),
-        debug=False
+        port=port
     )
