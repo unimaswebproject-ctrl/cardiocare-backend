@@ -1,2 +1,0 @@
-# cardiocare-backend
-cardiocare-backend
